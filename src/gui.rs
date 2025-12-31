@@ -5,12 +5,14 @@ use gtk::{
     gdk_pixbuf::Pixbuf,
     gio, glib,
     prelude::*,
-    Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, EventControllerMotion,
-    FlowBox, FlowBoxChild, Image, MessageDialog, ScrolledWindow, SearchEntry,
+    Adjustment, Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText,
+    EventControllerMotion, FlowBox, FlowBoxChild, Image, MessageDialog, Overlay, ScrolledWindow,
+    SearchEntry,
 };
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -18,7 +20,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::Arc,
 };
 
@@ -26,6 +28,270 @@ use crate::WallpaperBackend;
 
 const CONFIG_FILE: &str = "~/.config/hyprwall/config.ini";
 const CACHE_SIZE: usize = 100;
+
+/// Thumbnail cache directory (XDG-compliant)
+const THUMBNAIL_CACHE_DIR: &str = "~/.cache/hyprwall/thumbnails/";
+
+/// Supported video extensions for gSlapper backend
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov"];
+
+/// Check if a file extension is a supported video format
+fn is_video_extension(ext: &str) -> bool {
+    VIDEO_EXTENSIONS.iter().any(|&v| v.eq_ignore_ascii_case(ext))
+}
+
+/// Check if the current backend supports video wallpapers (only gSlapper)
+fn backend_supports_video() -> bool {
+    matches!(load_wallpaper_backend(), Some(WallpaperBackend::Gslapper))
+}
+
+/// Ensure the thumbnail cache directory exists
+fn ensure_cache_dir() -> Result<PathBuf, String> {
+    let cache_path = shellexpand::tilde(THUMBNAIL_CACHE_DIR).into_owned();
+    let path = PathBuf::from(cache_path);
+    
+    fs::create_dir_all(&path)
+        .map_err(|e| format!("Failed to create cache directory: {}", e))?;
+    
+    Ok(path)
+}
+
+/// Get the cache path for a video file using SHA256 hash of the full path
+fn get_cache_path(video_path: &Path) -> Result<PathBuf, String> {
+    let cache_dir = ensure_cache_dir()?;
+    
+    // Hash the full path to get a unique, collision-free filename
+    let mut hasher = Sha256::new();
+    hasher.update(video_path.to_string_lossy().as_bytes());
+    let hash = hasher.finalize();
+    let hash_hex = format!("{:x}", hash);
+    
+    // Use .png extension for the thumbnail
+    let thumbnail_name = format!("{}.png", hash_hex);
+    Ok(cache_dir.join(thumbnail_name))
+}
+
+/// Check if a cached thumbnail is valid (exists and newer than the source video)
+fn is_cache_valid(video_path: &Path, cache_path: &Path) -> bool {
+    // Check if cache file exists
+    if !cache_path.exists() {
+        return false;
+    }
+    
+    // Compare modification times
+    match (fs::metadata(video_path), fs::metadata(cache_path)) {
+        (Ok(video_meta), Ok(cache_meta)) => {
+            match (video_meta.modified(), cache_meta.modified()) {
+                (Ok(video_mtime), Ok(cache_mtime)) => {
+                    // Cache is valid if it's newer than or equal to the video
+                    cache_mtime >= video_mtime
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Check if ffmpeg is available on the system
+fn check_ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Track whether we've already shown the ffmpeg warning this session
+static FFMPEG_WARNING_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Show a warning dialog when ffmpeg is not installed (only once per session)
+fn show_ffmpeg_warning() {
+    // Only show warning once per session
+    if FFMPEG_WARNING_SHOWN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    
+    custom_error_popup(
+        "ffmpeg Not Found",
+        "ffmpeg is required for video thumbnails but was not found.\n\n\
+         Video files will display placeholder icons instead of thumbnails.\n\n\
+         Install ffmpeg to enable video thumbnail generation.",
+        false,
+    );
+}
+
+/// Get visible video paths from the FlowBox based on scroll position
+/// Returns paths of videos whose buttons are currently visible in the viewport
+fn get_visible_video_paths(
+    flowbox: &FlowBox,
+    vadjustment: &Adjustment,
+    video_widget_map: &VideoWidgetMap,
+) -> Vec<PathBuf> {
+    let scroll_top = vadjustment.value();
+    let viewport_height = vadjustment.page_size();
+    let scroll_bottom = scroll_top + viewport_height;
+
+    let mut visible_paths = Vec::new();
+    let video_map = video_widget_map.lock();
+
+    // Iterate through FlowBox children to find visible ones
+    let mut child = flowbox.first_child();
+    while let Some(widget) = child {
+        if let Some(flowbox_child) = widget.downcast_ref::<FlowBoxChild>() {
+            // Get the widget's allocation (position within the FlowBox)
+            let allocation = flowbox_child.allocation();
+            let child_top = allocation.y() as f64;
+            let child_bottom = child_top + allocation.height() as f64;
+
+            // Check if this child is visible in the viewport
+            let is_visible = child_bottom >= scroll_top && child_top <= scroll_bottom;
+
+            if is_visible {
+                // Check if this child contains a video by looking up in the video_widget_map
+                if let Some(button) = flowbox_child.child().and_downcast::<Button>() {
+                    if let Some(tooltip) = button.tooltip_text() {
+                        // Reconstruct path from tooltip (filename) and check if it's a video
+                        for (video_path, _image) in video_map.iter() {
+                            if let Some(name) = video_path.file_name().and_then(|n| n.to_str()) {
+                                if name == tooltip.as_str() {
+                                    visible_paths.push(video_path.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        child = widget.next_sibling();
+    }
+
+    visible_paths
+}
+
+/// Debounce time for scroll events (milliseconds)
+const SCROLL_DEBOUNCE_MS: u64 = 150;
+
+/// Extract a thumbnail from a video file using ffmpeg
+/// Seeks to 2 seconds to avoid black intro frames, scales to 250px width
+fn extract_thumbnail(video_path: &Path, cache_path: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("ffmpeg")
+        .arg("-ss")
+        .arg("2") // Seek to 2 seconds to avoid black intro frames
+        .arg("-i")
+        .arg(video_path)
+        .arg("-vframes")
+        .arg("1") // Extract only 1 frame
+        .arg("-vf")
+        .arg("scale=250:-1") // Scale to 250px width, maintain aspect ratio
+        .arg("-y") // Overwrite output file if it exists
+        .arg(cache_path)
+        .output()
+        .map_err(|e| format!("Failed to execute ffmpeg: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ffmpeg failed: {}", stderr));
+    }
+
+    Ok(())
+}
+
+/// Create a placeholder image for video files using GTK theme icon
+fn create_video_placeholder() -> Image {
+    let image = Image::from_icon_name("video-x-generic");
+    image.set_pixel_size(250);
+    image
+}
+
+/// Create a play icon overlay for video thumbnails
+fn create_play_overlay() -> Image {
+    let play_icon = Image::from_icon_name("media-playback-start-symbolic");
+    play_icon.set_pixel_size(48);
+    play_icon.set_halign(gtk::Align::Center);
+    play_icon.set_valign(gtk::Align::Center);
+    play_icon.set_opacity(0.8);
+    play_icon
+}
+
+/// Create an overlay widget containing an image with a play icon for videos
+fn create_video_overlay(image: &Image) -> Overlay {
+    let overlay = Overlay::new();
+    overlay.set_child(Some(image));
+    
+    let play_icon = create_play_overlay();
+    overlay.add_overlay(&play_icon);
+    
+    overlay
+}
+
+/// Create a button widget with an image, motion controller, preview gesture, and click handler
+fn create_image_button(image: &Image, path: &str) -> Button {
+    let button = Button::builder().child(image).build();
+    setup_button_behavior(&button, path);
+    button
+}
+
+/// Create a button widget for video with overlay (play icon indicator)
+fn create_video_button(image: &Image, path: &str) -> Button {
+    let overlay = create_video_overlay(image);
+    let button = Button::builder().child(&overlay).build();
+    setup_button_behavior(&button, path);
+    button
+}
+
+/// Set up common button behavior (hover, right-click preview, click to set wallpaper)
+fn setup_button_behavior(button: &Button, path: &str) {
+    button.set_has_frame(false);
+
+    let motion_controller = EventControllerMotion::new();
+    let button_weak = button.downgrade();
+    motion_controller.connect_enter(move |_, _, _| {
+        if let Some(button) = button_weak.upgrade() {
+            button.set_has_frame(true);
+        }
+    });
+    let button_weak = button.downgrade();
+    motion_controller.connect_leave(move |_| {
+        if let Some(button) = button_weak.upgrade() {
+            button.set_has_frame(false);
+        }
+    });
+    button.add_controller(motion_controller);
+
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    let path_clone_preview = path.to_string();
+    gesture.connect_released(move |gesture, _, _, _| {
+        if let Some(widget) = gesture.widget() {
+            show_preview_window(&path_clone_preview, &widget);
+        }
+    });
+    button.add_controller(gesture);
+
+    let file_name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Unknown");
+    button.set_tooltip_text(Some(file_name));
+
+    let path_clone2 = path.to_string();
+    button.connect_clicked(move |_| {
+        crate::set_wallpaper(path_clone2.clone());
+    });
+}
+
+/// Replace a video placeholder with the extracted thumbnail
+fn replace_placeholder_with_thumbnail(image: &Image, thumbnail_path: &Path) {
+    // Load the thumbnail from the cache
+    if let Ok(pixbuf) = Pixbuf::from_file_at_scale(thumbnail_path, 250, 250, true) {
+        let texture = Texture::for_pixbuf(&pixbuf);
+        image.set_paintable(Some(&texture));
+    } else {
+        eprintln!("Failed to load thumbnail: {:?}", thumbnail_path);
+    }
+}
 
 struct ImageCache {
     cache: HashMap<PathBuf, gdk::Texture>,
@@ -113,6 +379,9 @@ impl ImageLoader {
 
                         match extension.as_deref() {
                             Some("png" | "jpg" | "jpeg" | "gif") => Some(path),
+                            Some(ext) if backend_supports_video() && is_video_extension(ext) => {
+                                Some(path)
+                            }
                             _ => None,
                         }
                     } else {
@@ -121,6 +390,139 @@ impl ImageLoader {
                 })
             }));
         }
+    }
+}
+
+/// Video thumbnail extraction entry with priority
+#[derive(Debug, Clone)]
+struct ThumbnailJob {
+    video_path: PathBuf,
+    cache_path: PathBuf,
+    priority: u32, // Lower number = higher priority (0 = visible)
+}
+
+/// Manages background thumbnail extraction with priority queue
+struct ThumbnailExtractor {
+    queue: Arc<Mutex<VecDeque<ThumbnailJob>>>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+/// Mapping of video paths to their Image widgets for placeholder replacement
+type VideoWidgetMap = Arc<Mutex<HashMap<PathBuf, Image>>>;
+
+/// Shared state for scroll-aware thumbnail prioritization
+struct ScrollPriorityState {
+    extractor: Option<ThumbnailExtractor>,
+    video_widget_map: VideoWidgetMap,
+    last_scroll_time: AtomicU64,
+}
+
+impl ScrollPriorityState {
+    fn new() -> Self {
+        Self {
+            extractor: None,
+            video_widget_map: Arc::new(Mutex::new(HashMap::new())),
+            last_scroll_time: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Global shared state for scroll prioritization (used by scroll handler)
+type SharedScrollState = Arc<Mutex<ScrollPriorityState>>;
+
+
+impl ThumbnailExtractor {
+    fn new() -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Queue a video for thumbnail extraction
+    fn queue_video(&self, video_path: PathBuf, priority: u32) {
+        if let Ok(cache_path) = get_cache_path(&video_path) {
+            // Check if cache is already valid
+            if is_cache_valid(&video_path, &cache_path) {
+                return; // Skip extraction if cache is valid
+            }
+
+            let job = ThumbnailJob {
+                video_path,
+                cache_path,
+                priority,
+            };
+
+            let mut queue = self.queue.lock();
+            queue.push_back(job);
+        }
+    }
+
+    /// Re-prioritize videos based on visibility
+    fn prioritize_visible(&self, visible_paths: &[PathBuf]) {
+        let mut queue = self.queue.lock();
+        
+        // Update priorities for visible videos
+        for job in queue.iter_mut() {
+            if visible_paths.contains(&job.video_path) {
+                job.priority = 0; // Highest priority for visible videos
+            }
+        }
+
+        // Sort queue by priority (stable sort to maintain order within same priority)
+        let mut jobs: Vec<_> = queue.drain(..).collect();
+        jobs.sort_by_key(|job| job.priority);
+        queue.extend(jobs);
+    }
+
+    /// Cancel all pending extractions
+    fn cancel_all(&self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.queue.lock().clear();
+    }
+
+    /// Start background extraction worker thread
+    /// Returns a receiver channel that sends (video_path, thumbnail_path) on completion
+    fn start_worker(&self) -> crossbeam_channel::Receiver<(PathBuf, PathBuf)> {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let queue = Arc::clone(&self.queue);
+        let cancel_flag = Arc::clone(&self.cancel_flag);
+
+        std::thread::spawn(move || {
+            loop {
+                // Check for cancellation
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                // Get next job from queue
+                let job = {
+                    let mut q = queue.lock();
+                    q.pop_front()
+                };
+
+                match job {
+                    Some(job) => {
+                        // Extract thumbnail
+                        match extract_thumbnail(&job.video_path, &job.cache_path) {
+                            Ok(()) => {
+                                // Send completion notification
+                                let _ = sender.send((job.video_path, job.cache_path));
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to extract thumbnail for {:?}: {}", job.video_path, e);
+                            }
+                        }
+                    }
+                    None => {
+                        // Queue is empty, sleep briefly
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+
+        receiver
     }
 }
 
@@ -153,24 +555,57 @@ pub fn build_ui(app: &Application) {
 
     scrolled_window.set_child(Some(&flowbox));
 
-    let flowbox_ref = Rc::new(RefCell::new(flowbox));
+    let flowbox_ref = Rc::new(RefCell::new(flowbox.clone()));
     let image_loader = Rc::new(RefCell::new(ImageLoader::new()));
+    
+    // Create shared state for scroll-aware thumbnail prioritization
+    let scroll_state: SharedScrollState = Arc::new(Mutex::new(ScrollPriorityState::new()));
+
+    // Set up scroll handler for visible-first prioritization
+    let vadjustment = scrolled_window.vadjustment();
+    let flowbox_scroll = flowbox.clone();
+    let scroll_state_scroll = Arc::clone(&scroll_state);
+    vadjustment.connect_value_changed(move |adj| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        
+        let state = scroll_state_scroll.lock();
+        let last_time = state.last_scroll_time.load(Ordering::Relaxed);
+        
+        // Debounce: only process if enough time has passed
+        if now - last_time < SCROLL_DEBOUNCE_MS {
+            return;
+        }
+        state.last_scroll_time.store(now, Ordering::Relaxed);
+        
+        // Only re-prioritize if we have an active extractor with pending work
+        if let Some(ref extractor) = state.extractor {
+            let visible_paths = get_visible_video_paths(&flowbox_scroll, adj, &state.video_widget_map);
+            if !visible_paths.is_empty() {
+                extractor.prioritize_visible(&visible_paths);
+            }
+        }
+    });
 
     let choose_folder_button = Button::with_label("Change wallpaper folder");
     let flowbox_clone = Rc::clone(&flowbox_ref);
     let image_loader_clone = Rc::clone(&image_loader);
+    let scroll_state_folder = Arc::clone(&scroll_state);
     let window_weak = window.downgrade();
     choose_folder_button.connect_clicked(move |_| {
         if let Some(window) = window_weak.upgrade() {
-            choose_folder(&window, &flowbox_clone, &image_loader_clone);
+            choose_folder(&window, &flowbox_clone, &image_loader_clone, &scroll_state_folder);
         }
     });
 
     let refresh_button = Button::with_label("Refresh");
     let flowbox_clone = Rc::clone(&flowbox_ref);
     let image_loader_clone = Rc::clone(&image_loader);
+    let scroll_state_refresh = Arc::clone(&scroll_state);
     refresh_button.connect_clicked(move |_| {
-        refresh_images(&flowbox_clone, &image_loader_clone);
+        refresh_images(&flowbox_clone, &image_loader_clone, &scroll_state_refresh);
     });
 
     let random_button = Button::with_label("Random");
@@ -183,6 +618,7 @@ pub fn build_ui(app: &Application) {
     backend_combo.append(Some("swww"), "Swww");
     backend_combo.append(Some("wallutils"), "Wallutils");
     backend_combo.append(Some("feh"), "Feh");
+    backend_combo.append(Some("gslapper"), "gSlapper");
 
     let current_backend = *crate::CURRENT_BACKEND.lock();
     let backend_id = match current_backend {
@@ -192,11 +628,13 @@ pub fn build_ui(app: &Application) {
         WallpaperBackend::Swww => "swww",
         WallpaperBackend::Wallutils => "wallutils",
         WallpaperBackend::Feh => "feh",
+        WallpaperBackend::Gslapper => "gslapper",
     };
     backend_combo.set_active_id(Some(backend_id));
 
     let flowbox_clone_backend = Rc::clone(&flowbox_ref);
     let image_loader_clone_backend = Rc::clone(&image_loader);
+    let scroll_state_backend = Arc::clone(&scroll_state);
     backend_combo.connect_changed(move |combo| {
         if let Some(active_id) = combo.active_id() {
             let backend = match active_id.as_str() {
@@ -206,10 +644,11 @@ pub fn build_ui(app: &Application) {
                 "swww" => WallpaperBackend::Swww,
                 "wallutils" => WallpaperBackend::Wallutils,
                 "feh" => WallpaperBackend::Feh,
+                "gslapper" => WallpaperBackend::Gslapper,
                 _ => return,
             };
             crate::set_wallpaper_backend(backend);
-            refresh_images(&flowbox_clone_backend, &image_loader_clone_backend);
+            refresh_images(&flowbox_clone_backend, &image_loader_clone_backend, &scroll_state_backend);
         }
     });
 
@@ -284,12 +723,14 @@ pub fn build_ui(app: &Application) {
 
     let flowbox_clone_window = Rc::clone(&flowbox_ref);
     let image_loader_clone_window = Rc::clone(&image_loader);
+    let scroll_state_window = Arc::clone(&scroll_state);
     window.connect_show(move |_| {
         if let Some(last_path) = load_last_path() {
             let flowbox_clone2 = Rc::clone(&flowbox_clone_window);
             let image_loader_clone2 = Rc::clone(&image_loader_clone_window);
+            let scroll_state_clone2 = Arc::clone(&scroll_state_window);
             glib::idle_add_local(move || {
-                load_images(&last_path, &flowbox_clone2, &image_loader_clone2);
+                load_images(&last_path, &flowbox_clone2, &image_loader_clone2, &scroll_state_clone2);
                 glib::ControlFlow::Break
             });
         }
@@ -313,6 +754,7 @@ fn choose_folder(
     window: &ApplicationWindow,
     flowbox: &Rc<RefCell<FlowBox>>,
     image_loader: &Rc<RefCell<ImageLoader>>,
+    scroll_state: &SharedScrollState,
 ) {
     let dialog = gtk::FileChooserDialog::new(
         Some("Change wallpaper folder"),
@@ -330,10 +772,11 @@ fn choose_folder(
 
     let flowbox_clone = Rc::clone(flowbox);
     let image_loader_clone = Rc::clone(image_loader);
+    let scroll_state_clone = Arc::clone(scroll_state);
     dialog.connect_response(move |dialog, response| {
         if response == gtk::ResponseType::Accept {
             if let Some(folder) = dialog.file().and_then(|f| f.path()) {
-                load_images(&folder, &flowbox_clone, &image_loader_clone);
+                load_images(&folder, &flowbox_clone, &image_loader_clone, &scroll_state_clone);
                 save_last_path(&folder);
             }
         }
@@ -347,8 +790,19 @@ fn load_images(
     folder: &Path,
     flowbox: &Rc<RefCell<FlowBox>>,
     image_loader: &Rc<RefCell<ImageLoader>>,
+    scroll_state: &SharedScrollState,
 ) {
     let mut image_loader = image_loader.borrow_mut();
+
+    // Cancel any existing extraction before starting a new load
+    {
+        let mut state = scroll_state.lock();
+        if let Some(ref extractor) = state.extractor {
+            extractor.cancel_all();
+        }
+        state.extractor = None;
+        state.video_widget_map.lock().clear();
+    }
 
     if let Some(flag) = &image_loader.cancel_flag {
         flag.store(true, Ordering::Relaxed);
@@ -358,7 +812,19 @@ fn load_images(
 
     let batch = image_loader.queue.drain(..).collect::<Vec<_>>();
     let cache = Arc::clone(&image_loader.cache);
-    let backend_supports_gif = load_wallpaper_backend() == Some(WallpaperBackend::Swww);
+    let backend_supports_gif = matches!(
+        load_wallpaper_backend(),
+        Some(WallpaperBackend::Swww) | Some(WallpaperBackend::Gslapper)
+    );
+    let backend_supports_videos = backend_supports_video();
+
+    // Separate videos from images
+    let (videos, images): (Vec<_>, Vec<_>) = batch.into_iter().partition(|path| {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| is_video_extension(ext))
+            .unwrap_or(false)
+    });
 
     let flowbox_clone = Rc::clone(flowbox);
     let (sender, receiver) = unbounded::<(Texture, String)>();
@@ -367,13 +833,103 @@ fn load_images(
         flowbox.borrow().remove(&child);
     }
 
+    // Add video placeholders immediately if backend supports videos
+    // Also start thumbnail extraction with scroll-aware prioritization
+    if backend_supports_videos && !videos.is_empty() {
+        // Check if ffmpeg is available before attempting thumbnail extraction
+        let ffmpeg_available = check_ffmpeg_available();
+        
+        let flowbox_ref = flowbox.borrow();
+        
+        // Get the shared video widget map from scroll state
+        let video_widget_map = {
+            let state = scroll_state.lock();
+            Arc::clone(&state.video_widget_map)
+        };
+        
+        // Track videos that need extraction (not cached)
+        let mut videos_needing_extraction: Vec<PathBuf> = Vec::new();
+        
+        for video_path in &videos {
+            let path_str = video_path.to_str().unwrap_or("");
+            
+            // Check if we have a valid cached thumbnail
+            let cached_thumbnail = get_cache_path(video_path)
+                .ok()
+                .filter(|cache_path| is_cache_valid(video_path, cache_path));
+            
+            let image = if let Some(cache_path) = cached_thumbnail {
+                // Load from cache - create image with thumbnail
+                if let Ok(pixbuf) = Pixbuf::from_file_at_scale(&cache_path, 250, 250, true) {
+                    let texture = Texture::for_pixbuf(&pixbuf);
+                    let img = Image::from_paintable(Some(&texture));
+                    img.set_pixel_size(250);
+                    img
+                } else {
+                    // Cache file exists but failed to load - use placeholder and re-extract
+                    videos_needing_extraction.push(video_path.clone());
+                    create_video_placeholder()
+                }
+            } else {
+                // No valid cache - use placeholder and queue for extraction
+                videos_needing_extraction.push(video_path.clone());
+                create_video_placeholder()
+            };
+            
+            let button = create_video_button(&image, path_str);
+            flowbox_ref.insert(&button, -1);
+
+            // Store the image widget for later replacement (only needed for non-cached)
+            video_widget_map.lock().insert(video_path.clone(), image);
+        }
+        drop(flowbox_ref);
+
+        // Start thumbnail extraction for videos without valid cache
+        if ffmpeg_available && !videos_needing_extraction.is_empty() {
+            let extractor = ThumbnailExtractor::new();
+            
+            // Queue videos that need extraction (default priority = 100)
+            for video_path in &videos_needing_extraction {
+                extractor.queue_video(video_path.clone(), 100);
+            }
+            
+            // Start background extraction worker
+            let thumbnail_receiver = extractor.start_worker();
+            
+            // Store the extractor in shared state for scroll-aware prioritization
+            {
+                let mut state = scroll_state.lock();
+                state.extractor = Some(extractor);
+            }
+            
+            // Set up idle handler to replace placeholders as thumbnails complete
+            let video_widget_map_clone = Arc::clone(&video_widget_map);
+            glib::source::idle_add_local(move || {
+                match thumbnail_receiver.try_recv() {
+                    Ok((video_path, thumbnail_path)) => {
+                        if let Some(image) = video_widget_map_clone.lock().get(&video_path) {
+                            replace_placeholder_with_thumbnail(image, &thumbnail_path);
+                        }
+                        ControlFlow::Continue
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => ControlFlow::Continue,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => ControlFlow::Break,
+                }
+            });
+        } else if !ffmpeg_available && !videos_needing_extraction.is_empty() {
+            eprintln!("ffmpeg not found - video thumbnails will not be generated");
+            show_ffmpeg_warning();
+        }
+    }
+
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_flag_clone = Arc::clone(&cancel_flag);
     let cancel_flag_clone2 = Arc::clone(&cancel_flag);
 
+    // Load images in background thread (existing behavior)
     std::thread::spawn(move || {
         let num_cores = num_cpus::get();
-        batch
+        images
             .par_iter()
             .with_max_len(num_cores)
             .for_each_with(sender.clone(), |s, path| {
@@ -408,6 +964,7 @@ fn load_images(
             });
     });
 
+    // Process loaded images in the main thread
     glib::source::idle_add_local(move || {
         if cancel_flag_clone2.load(Ordering::Relaxed) {
             return ControlFlow::Break;
@@ -420,45 +977,7 @@ fn load_images(
                     let image = Image::from_paintable(Some(&texture));
                     image.set_pixel_size(250);
 
-                    let button = Button::builder().child(&image).build();
-                    button.set_has_frame(false);
-
-                    let motion_controller = EventControllerMotion::new();
-                    let button_weak = button.downgrade();
-                    motion_controller.connect_enter(move |_, _, _| {
-                        if let Some(button) = button_weak.upgrade() {
-                            button.set_has_frame(true);
-                        }
-                    });
-                    let button_weak = button.downgrade();
-                    motion_controller.connect_leave(move |_| {
-                        if let Some(button) = button_weak.upgrade() {
-                            button.set_has_frame(false);
-                        }
-                    });
-                    button.add_controller(motion_controller);
-
-                    let gesture = gtk::GestureClick::new();
-                    gesture.set_button(3);
-                    let path_clone_preview = path_clone.clone();
-                    gesture.connect_released(move |gesture, _, _, _| {
-                        if let Some(widget) = gesture.widget() {
-                            show_preview_window(&path_clone_preview, &widget);
-                        }
-                    });
-                    button.add_controller(gesture);
-
-                    let file_name = Path::new(&path_clone)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("Unknown");
-                    button.set_tooltip_text(Some(file_name));
-
-                    let path_clone2 = path_clone.clone();
-                    button.connect_clicked(move |_| {
-                        crate::set_wallpaper(path_clone2.clone());
-                    });
-
+                    let button = create_image_button(&image, &path_clone);
                     flowbox.insert(&button, -1);
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
@@ -517,22 +1036,24 @@ pub fn save_last_path(path: &Path) {
 
 fn set_random_wallpaper(_flowbox: &Rc<RefCell<FlowBox>>, image_loader: &Rc<RefCell<ImageLoader>>) {
     let image_loader = image_loader.borrow();
+    let supports_video = backend_supports_video();
     if let Some(current_folder) = &image_loader.current_folder {
         if let Ok(entries) = fs::read_dir(current_folder) {
             let images: Vec<_> = entries
                 .filter_map(|entry| {
                     entry.ok().and_then(|e| {
                         let path = e.path();
-                        if path.is_file()
-                            && matches!(
-                                path.extension().and_then(|e| e.to_str()),
-                                Some("png" | "jpg" | "jpeg")
-                            )
-                        {
-                            Some(path)
-                        } else {
-                            None
+                        if path.is_file() {
+                            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                                let is_image =
+                                    matches!(ext.to_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif");
+                                let is_video = supports_video && is_video_extension(ext);
+                                if is_image || is_video {
+                                    return Some(path);
+                                }
+                            }
                         }
+                        None
                     })
                 })
                 .collect();
@@ -619,6 +1140,7 @@ pub fn save_wallpaper_backend(backend: &WallpaperBackend) {
         WallpaperBackend::Swww => "swww",
         WallpaperBackend::Wallutils => "wallutils",
         WallpaperBackend::Feh => "feh",
+        WallpaperBackend::Gslapper => "gslapper",
         WallpaperBackend::None => "none",
     };
 
@@ -658,13 +1180,14 @@ pub fn load_wallpaper_backend() -> Option<WallpaperBackend> {
                     "swww" => Some(WallpaperBackend::Swww),
                     "wallutils" => Some(WallpaperBackend::Wallutils),
                     "feh" => Some(WallpaperBackend::Feh),
+                    "gslapper" => Some(WallpaperBackend::Gslapper),
                     _ => None,
                 }
             })
     })
 }
 
-fn refresh_images(flowbox: &Rc<RefCell<FlowBox>>, image_loader: &Rc<RefCell<ImageLoader>>) {
+fn refresh_images(flowbox: &Rc<RefCell<FlowBox>>, image_loader: &Rc<RefCell<ImageLoader>>, scroll_state: &SharedScrollState) {
     let current_folder = {
         let image_loader = image_loader.borrow();
         image_loader.current_folder.clone()
@@ -674,7 +1197,7 @@ fn refresh_images(flowbox: &Rc<RefCell<FlowBox>>, image_loader: &Rc<RefCell<Imag
         while let Some(child) = flowbox.borrow().first_child() {
             flowbox.borrow().remove(&child);
         }
-        load_images(&folder, flowbox, image_loader);
+        load_images(&folder, flowbox, image_loader, scroll_state);
     }
 }
 

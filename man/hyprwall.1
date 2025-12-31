@@ -10,7 +10,20 @@ hyprwall \- A tool for setting wallpapers on Wayland (multiple backends). Writte
 .SH DESCRIPTION
 An unofficial GUI for setting wallpapers with multiple backends, built with GTK4 and Rust.
 .br
-Supports supports a variety of wallpaper backends: \fIswaybg\fR, \fIswww\fR, \fIwallutils\fR, \fIfeh\fR, and \fIhyprpaper\fR.
+Supports a variety of wallpaper backends: \fIswaybg\fR, \fIswww\fR, \fIwallutils\fR, \fIfeh\fR, \fIhyprpaper\fR, and \fIgslapper\fR.
+
+.SH VIDEO WALLPAPER SUPPORT
+When using the \fIgslapper\fR backend, Hyprwall supports video wallpapers in the following formats:
+MP4, MKV, WebM, AVI, and MOV.
+.br
+
+Video thumbnails are automatically generated using \fBffmpeg\fR and cached in
+\fI~/.cache/hyprwall/thumbnails/\fR for fast loading on subsequent visits.
+Videos are displayed with a play icon overlay to distinguish them from static images.
+.br
+
+\fBNote:\fR \fBffmpeg\fR must be installed for video thumbnail generation.
+If ffmpeg is not available, videos will display a generic placeholder icon.
 
 .SH GUI
 .TP

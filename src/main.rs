@@ -26,6 +26,7 @@ pub enum WallpaperBackend {
     Swww,
     Wallutils,
     Feh,
+    Gslapper,
 }
 
 #[derive(Parser)]
@@ -183,6 +184,7 @@ fn set_backend(backend: &str) {
         "swww" => WallpaperBackend::Swww,
         "wallutils" => WallpaperBackend::Wallutils,
         "feh" => WallpaperBackend::Feh,
+        "gslapper" => WallpaperBackend::Gslapper,
         _ => {
             eprintln!("Invalid backend specified. Using default (Hyprpaper).");
             WallpaperBackend::Hyprpaper
@@ -242,6 +244,14 @@ fn set_random_wallpaper() {
     });
 }
 
+/// Supported video extensions for gSlapper backend
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov"];
+
+/// Check if a file extension is a supported video format
+fn is_video_extension(ext: &str) -> bool {
+    VIDEO_EXTENSIONS.iter().any(|&v| v.eq_ignore_ascii_case(ext))
+}
+
 async fn get_random_wallpaper() -> Result<String, String> {
     let config_path = tilde("~/.config/hyprwall/config.ini").into_owned();
     let contents = tokio::fs::read_to_string(&config_path)
@@ -261,16 +271,19 @@ async fn get_random_wallpaper() -> Result<String, String> {
         .map_err(|e| format!("Failed to read wallpaper directory: {}", e))?;
 
     let mut wallpapers = Vec::new();
+    let current_backend = *CURRENT_BACKEND.lock();
+    let supports_video = current_backend == WallpaperBackend::Gslapper;
 
     while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
         let path = entry.path();
-        if path.is_file()
-            && matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("png" | "jpg" | "jpeg")
-            )
-        {
-            wallpapers.push(path);
+        if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let is_image = matches!(ext.to_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif");
+                let is_video = supports_video && is_video_extension(ext);
+                if is_image || is_video {
+                    wallpapers.push(path);
+                }
+            }
         }
     }
 
@@ -310,6 +323,7 @@ async fn set_wallpaper_internal(path: &str) -> Result<(), String> {
         WallpaperBackend::Swww => set_swww_wallpaper(path).await,
         WallpaperBackend::Wallutils => set_wallutils_wallpaper(path).await,
         WallpaperBackend::Feh => set_feh_wallpaper(path).await,
+        WallpaperBackend::Gslapper => set_gslapper_wallpaper(path).await,
         WallpaperBackend::None => Err("No wallpaper backend set".to_string()),
     };
 
@@ -325,6 +339,7 @@ async fn kill_other_backends(current_backend: WallpaperBackend) {
         ("hyprpaper", WallpaperBackend::Hyprpaper),
         ("swaybg", WallpaperBackend::Swaybg),
         ("swww-daemon", WallpaperBackend::Swww),
+        ("gslapper", WallpaperBackend::Gslapper),
     ];
 
     for (process_name, backend) in backends.iter() {
@@ -388,6 +403,12 @@ async fn set_feh_wallpaper(path: &str) -> Result<(), String> {
     spawn_background_process(&command).await
 }
 
+async fn set_gslapper_wallpaper(path: &str) -> Result<(), String> {
+    // gslapper uses '*' for all monitors
+    let command = format!("gslapper -o \"fill\" '*' \"{}\"", path);
+    spawn_background_process(&command).await
+}
+
 async fn spawn_background_process(command: &str) -> Result<(), String> {
     let output = TokioCommand::new("sh")
         .arg("-c")
@@ -444,6 +465,7 @@ async fn ensure_backend_running() -> Result<(), String> {
         WallpaperBackend::Swww => ensure_swww_running().await,
         WallpaperBackend::Wallutils => Ok(()),
         WallpaperBackend::Feh => Ok(()),
+        WallpaperBackend::Gslapper => Ok(()), // gslapper doesn't need a daemon
         WallpaperBackend::None => Err("No wallpaper backend set".to_string()),
     }
 }
@@ -528,6 +550,7 @@ async fn kill_previous_backend(backend: WallpaperBackend) {
         WallpaperBackend::Hyprpaper => "hyprpaper",
         WallpaperBackend::Swaybg => "swaybg",
         WallpaperBackend::Swww => "swww-daemon",
+        WallpaperBackend::Gslapper => "gslapper",
         WallpaperBackend::Wallutils => return,
         WallpaperBackend::Feh => return,
         WallpaperBackend::None => return,

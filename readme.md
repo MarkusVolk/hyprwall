@@ -17,12 +17,13 @@ An unofficial GUI for setting wallpapers with multiple backends, built with GTK4
 - **High capacity** - Hyprwall can handle a large number of wallpapers (over 1000 at one time!) without any issues.
 - **Multiple monitors** - Hyprwall supports setting wallpapers on **Multiple** monitors at once.
 - **True async** - Hyprwall is built to be asynchronous, it uses tokio to run commands in this manner massively improving performance.
-- **Cross display protocol/server support** - Hyprwall supports both **wayland** (swaybg, swww, hyprpaper, wallutils) and **x11** (feh, wallutils).
+- **Cross display protocol/server support** - Hyprwall supports both **wayland** (swaybg, swww, hyprpaper, wallutils, gslapper) and **x11** (feh, wallutils).
 - **Cli args** - Hyprwall supports command line arguments, to view these type **`hyprwall --help`**, **--restore** is one of them, if you wish you can restore your last used wallpaper in the gui with this argument.
-- **GIF support** - Hyprwall supports GIFs, but only if the **swww** backend is used.
+- **GIF support** - Hyprwall supports GIFs, but only if the **swww** or **gslapper** backend is used.
+- **Video wallpaper support** - Hyprwall supports video wallpapers (MP4, MKV, WebM, AVI, MOV) when using the **gslapper** backend. Video thumbnails are automatically generated using ffmpeg and cached for fast loading. A play icon overlay distinguishes videos from images.
 - **Search functionality** - Hyprwall has search functionality that can filter through your wallpapers in real time.
 - **Previewable images** - Hyprwall can preview images at a much larger scale via right clicking on an image: it will bring up a preview window.
-- **Supports swaybg, swww, wallutils, feh, and hyprpaper** - Hyprwall supports a variety of wallpaper backends, so you can use it with your preferred wallpaper tool.
+- **Supports swaybg, swww, wallutils, feh, hyprpaper, and gslapper** - Hyprwall supports a variety of wallpaper backends, so you can use it with your preferred wallpaper tool.
 
 <div align='center'>
 
@@ -35,6 +36,7 @@ An unofficial GUI for setting wallpapers with multiple backends, built with GTK4
 - IPC enabled **(only for hyprland / hyprpaper users)**
 - any backend listed above installed
 - GTK-4 installed
+- **ffmpeg** (optional) - Required for video thumbnail generation when using gSlapper backend
 
 ## Installation
 
